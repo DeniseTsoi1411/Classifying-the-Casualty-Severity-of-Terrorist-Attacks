@@ -2,7 +2,7 @@
 
 Can the characteristics of a terrorist attack (how it was carried out, the weapon, the target and the location) predict how many people it will hurt? This project trains and compares five classifiers on 50 years of the Global Terrorism Database (GTD) to sort attacks into four severity classes.
 
-> **Group project.** Completed by a team of 5 students for [UNIT CODE – Unit name] at the University of Sydney (Semester 2, 2026). Shared here as part of my portfolio, with the team's agreement. My contributions are listed [below](#my-contributions).
+> **Group project.** Completed by a team of 5 students for Computational Statistics at the University of Sydney (Semester 2, 2026). Shared here as part of my portfolio, with the team's agreement. My contributions are listed below.
 
 **[View the full report](terrorism_casualty_severity.html)**: download it, or see [Viewing the report](#viewing-the-report).
 
@@ -98,9 +98,9 @@ R · R Markdown · tidyverse (dplyr, ggplot2) · caret · ranger · xgboost · g
 
 ## My contributions
 
-- [e.g. Designed the leakage-safe preprocessing and cross-validation pipeline]
-- [e.g. Implemented and tuned the random forest and XGBoost models]
-- [e.g. Wrote the EDA and evaluation sections of the report]
+- Designed the leakage-safe preprocessing and cross-validation pipeline
+- Designed and implemented most of the train and test code logic
+- Wrote the complete report
 
 ## Limitations
 
