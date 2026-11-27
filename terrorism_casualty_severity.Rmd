@@ -1,0 +1,1046 @@
+---
+title: "How Deadly Will It Be? Classifying the Casualty Severity of Terrorist Attacks"
+subtitle: "Group project"
+output:
+  html_document:
+    code_folding: hide
+    toc: true
+    toc_float: true
+    number_sections: true
+    theme: flatly
+    self_contained: true
+---
+
+```{css, echo = FALSE}
+body { font-size: 14px; line-height: 1.5; }
+h1.title { font-size: 30px; }
+table { font-size: 13px; }
+.caption, caption { font-size: 13px; color: #555; }
+@media print {
+  .tocify, #TOC, .code-folding-btn, .btn-group { display: none !important; }
+  .toc-content { width: 100% !important; margin-left: 0 !important; }
+  a[href]:after { content: none !important; }
+  .figure { break-inside: avoid; }
+  h1, h2, h3, thead { break-after: avoid; }
+}
+.callout { border-left: 4px solid #9E2A2B; background: #f7f3f2; padding: 10px 14px; margin: 12px 0; }
+```
+
+```{r knitr-opts, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", dpi = 110, fig.width = 9, out.width = "78%")
+# Expensive steps (tuning, CV, final fit) are cached in cache/v2_*.rds by `cached()`.
+# Delete those files to re-run them from scratch.
+```
+
+```{r setup}
+library(dplyr); library(tidyr); library(readxl); library(tibble); library(purrr)
+library(ggplot2); library(forcats); library(scales); library(patchwork); library(caret)
+library(Matrix); library(glmnet); library(rpart); library(ranger); library(xgboost); library(naivebayes)
+
+class_levels <- c("None", "Low", "Moderate", "High")
+n_cores <- max(1, parallel::detectCores() - 1)
+dir.create("cache", showWarnings = FALSE)
+
+# Store results in cache to make future runs quicker (This code was created with the assistance of AI)
+cached <- function(name, expr) {
+  f <- file.path("cache", paste0(name, ".rds"))
+  if (file.exists(f)) return(readRDS(f))
+  val <- force(expr)
+  saveRDS(val, f)
+  val
+}
+```
+
+```{r style, include = FALSE}
+sev_cols <- c(None = "#B8C4CE", Low = "#F2B880", Moderate = "#E07B53", High = "#9E2A2B")
+theme_set(theme_minimal(base_size = 12) +
+            theme(panel.grid.minor = element_blank(), plot.title = element_text(face = "bold"),
+                  plot.title.position = "plot", legend.position = "top"))
+pct <- function(x, d = 1) paste0(format(round(100 * x, d), nsmall = d), "%")
+num <- function(x) trimws(format(x, big.mark = ","))
+```
+
+# Introduction and Motivation
+
+Between 1970 and 2020 the Global Terrorism Database (GTD) recorded more than 200,000 terrorist attacks. While most attacks did not hurt anybody, a small share killed or injured dozens of people. When an attack is reported, the first question for hospitals, ambulance services, police and governments is **how many people are likely to be hurt**. Early casualty figures are often incomplete, and resources have to be committed before the true toll is known.
+
+The 2025 attack at Bondi Beach in Sydney shows why this matters in Australia. Our plan proposed using history as a benchmark: given what is known about an attack (how it was carried out, the weapon, the target and the location), what severity would comparable past attacks suggest? A model like this supports two decisions:
+
+- **Response planning.** If an attack's profile resembles past high-casualty events, it should be escalated straight away, for example by activating mass-casualty hospital protocols.
+- **After-action review.** Governments and analysts can ask whether an attack was more or less severe than its profile predicted. That points to factors history does not capture, such as crowd density, response times or security gaps.
+
+::: callout
+**Research question.** Can the characteristics of a terrorist attack recorded in the GTD (attack type, weapon, target, location, perpetrator and context) classify its casualty severity as **None (0)**, **Low (1–4)**, **Moderate (5–10)** or **High (\>10 killed + wounded)**?
+:::
+
+# Exploratory Data Analysis
+
+## Data source and suitability
+
+```{r load}
+# Columns found useful in our earlier exploratory analysis
+raw_cols <- c("eventid", "iyear", "imonth", "extended", "country_txt", "region_txt", "latitude", "longitude",
+              "vicinity", "doubtterr", "multiple", "suicide", "attacktype1_txt", "attacktype2_txt", "attacktype3_txt",
+              "targtype1_txt", "targsubtype1_txt", "natlty1_txt", "targtype2_txt", "targtype3_txt", "gname",
+              "individual", "nperps", "claimed", "weaptype1_txt", "weapsubtype1_txt", "weaptype2_txt",
+              "weaptype3_txt", "weaptype4_txt", "nkill", "nwound", "ishostkid", "INT_ANY")
+
+nice_names <- c(attacktype1_txt = "Attack type", weapsubtype1_txt = "Weapon sub-type", weaptype1_txt = "Weapon type",
+                longitude = "Longitude", latitude = "Latitude", iyear = "Year", targsubtype1_txt = "Target sub-type",
+                targtype1_txt = "Target type", country_txt = "Country", region_txt = "Region",
+                claimed = "Responsibility claimed", gname = "Perpetrator group", INT_ANY = "International attack",
+                multiple = "Part of multiple incident", perps = "No. of perpetrators", ishostkid = "Hostages taken")
+
+# Depending on the column name assign its value type, and skip the columns we do not use (AI Assistance was used for this)
+gtd_file <- "globalterrorismdb_0522dist.xlsx"
+all_cols <- names(read_excel(gtd_file, n_max = 0))
+raw_types <- rep("skip", length(all_cols))
+raw_types[all_cols %in% raw_cols] <- "numeric"
+raw_types[all_cols %in% raw_cols & (grepl("_txt$", all_cols) | all_cols == "gname")] <- "text"
+
+gtd_raw <- cached("v2_gtd_raw", read_excel(gtd_file, col_types = raw_types))
+```
+
+We use the GTD 1970–2020 release (National Consortium for the Study of Terrorism and Responses to Terrorism [START], 2022), which is compiled from open-source media reports (LaFree & Dugan, 2007). All coding decisions follow the GTD codebook (START, 2021). The data meet four of the five dataset requirements:
+
+| Requirement | Evidence in the GTD |
+|--------------------------------|----------------------------------------|
+| **Large** | `r num(nrow(gtd_raw))` attacks. Tuning five models with cross-validation on this many rows is expensive, so hyperparameters were tuned on a 30,000-row stratified subset. |
+| **Complex** | `r length(all_cols)` variables: This included numeric counts and coordinates, binary flags, and categorical codes with up to `r num(n_distinct(gtd_raw$gname))` levels (perpetrator group). We cut this to 26 predictors. |
+| **Messy** | Casualty counts are unknown for `r pct(mean(is.na(gtd_raw$nkill + gtd_raw$nwound)))` of attacks. "Unknown" is coded as `-9`/`-99` in flags and counts. Casualties are extremely right-skewed (median: `r median(gtd_raw$nkill + gtd_raw$nwound, na.rm = TRUE)`, maximum: `r num(max(gtd_raw$nkill + gtd_raw$nwound, na.rm = TRUE))`). |
+| **Multi-class** | Four ordered severity classes, with the High and Moderate classes making up only 10–12% each. |
+
+## Cleaning summary
+
+```{r clean}
+# Helper function to assign 1, 0 and others into Yes, No and Unknown
+yesno <- function(x) factor(case_when(x == 1 ~ "Yes", x == 0 ~ "No", TRUE ~ "Unknown"),
+                            levels = c("No", "Yes", "Unknown"))
+
+# Check if there duplicated event id
+stopifnot(!any(duplicated(gtd_raw$eventid)))
+
+# Filter rows to keep only when both nkill and nwound are not empty and >= 0 
+n_raw <- nrow(gtd_raw)
+gtd <- gtd_raw %>% filter(nkill >= 0,nwound >= 0)
+n_known <- nrow(gtd)
+
+# Remove rows where there is doubt it is a terrorist attack  (0 = confirmed attack)
+gtd <- gtd %>% filter(is.na(doubtterr) | doubtterr != 1)
+
+cleaning_log <- tibble(
+  step = c("Raw GTD 1970–2020",
+           "Killed and wounded counts both known", "Excluding doubted terrorism (doubtterr = 1)"),
+  rows = c(n_raw, n_known, nrow(gtd)))
+
+gtd <- gtd %>%
+  mutate(casualties = nkill + nwound,
+         casualty_class = cut(casualties, c(-Inf, 0, 4, 10, Inf), labels = class_levels),
+         across(c(suicide, multiple, claimed, extended, vicinity, individual, ishostkid, INT_ANY), yesno),
+         suicide = droplevels(suicide))
+
+#Create Table
+knitr::kable(cleaning_log %>% mutate(rows = num(rows)), col.names = c("Step", "Rows remaining"),
+             caption = "Table 1. Cleaning steps and rows retained.")
+```
+
+While investigating the dataset, there were no duplicated event IDs and no negative casualty counts. Attacks with an unknown killed or wounded count were dropped rather than set to zero. As specified in the GTD codebook, a blank count means "unknown" rather than "nobody hurt", so setting it to zero would create no-casualty events. We also excluded events that were flagged as possibly not terrorism (`doubtterr = 1`, e.g. insurgency or ordinary crime), because the research question is about terrorist attacks. Extreme casualty counts were kept as they are real mass-casualty events (e.g. 11 September 2001), and converting counts to classes makes them harmless for modelling.
+
+## Analysing the distribution of casualty severity
+
+```{r fig-outcome, out.width = "100%", fig.height = 2.9, fig.cap = "Figure 1. Left: casualties per attack (log scale) with class cut-offs. Right: class shares after cleaning."}
+
+p1 <- ggplot(gtd, aes(casualties + 1)) +
+  geom_histogram(bins = 30, fill = "#5B7083", colour = "white") +
+  scale_x_log10(labels = function(x) num(x - 1), breaks = c(1, 2, 5, 11, 101, 1001, 10001)) +
+  geom_vline(xintercept = c(1.5, 5.5, 11.5), linetype = "dashed", colour = "#9E2A2B") +
+  labs(x = "Casualties (killed + wounded)", y = "Attacks", title = "Heavily right-skewed")
+
+p2 <- gtd %>% count(casualty_class) %>% mutate(share = n / sum(n)) %>%
+  ggplot(aes(casualty_class, share, fill = casualty_class)) + geom_col(width = 0.7) +
+  geom_text(aes(label = pct(share)), vjust = -0.3, size = 3.6) +
+  scale_fill_manual(values = sev_cols, guide = "none") +
+  scale_y_continuous(labels = percent, expand = expansion(mult = c(0, 0.12))) +
+  labs(x = NULL, y = "Share of attacks", title = "Proportion by Severity Class")
+
+p1 + p2 + plot_layout(widths = c(1.4, 1))
+```
+
+The left panel shows the raw number of casualties per attack on a log scale, with dashed lines at the class cut-offs. The right panel shows the share of attacks in each class after cleaning. After cleaning, the median attack has `r median(gtd$casualties)` casualty and the mean is `r sprintf("%.2f", mean(gtd$casualties))`. This indicates that having a low proportion of high severity attacks can pull the mean far above a typical attack.
+
+The cut-offs follow natural breaks in the skewed distribution: zero, a handful of victims (1–4, up to the upper quartile), up to the outlier fence (Q3 + 1.5×IQR = `r quantile(gtd$casualties, 0.75) + 1.5 * IQR(gtd$casualties)`), and beyond. This indicates the severe class imbalance: Moderate and High together are about `r pct(mean(gtd$casualty_class %in% c("Moderate", "High")), 0)` of attacks. Accuracy alone would therefore reward a model that never predicts the rare, most dangerous class. This shaped both the choice of evaluation metric and the use of class weights.
+
+## Which attack characteristics relate to severity?
+
+```{r fig-attack, fig.height = 3.0, fig.cap = "Figure 2. Severity mix by attack type (sorted by share of High-casualty attacks)."}
+gtd %>% count(attacktype1_txt, casualty_class) %>% group_by(attacktype1_txt) %>%
+  mutate(share = n / sum(n), high = sum(share[casualty_class == "High"])) %>% ungroup() %>%
+  mutate(attacktype1_txt = fct_reorder(attacktype1_txt, high)) %>%
+  ggplot(aes(share, attacktype1_txt, fill = fct_rev(casualty_class))) + geom_col(width = 0.75) +
+  scale_fill_manual(values = sev_cols, breaks = class_levels, name = NULL) +
+  scale_x_continuous(labels = percent) + labs(x = "Share of attacks", y = NULL)
+```
+
+```{r fig-time, fig.height = 3.2, fig.cap = "Figure 3. Share of attacks with more than 10 casualties, by region and decade (regions with ≥1,000 attacks)."}
+gtd %>% mutate(decade = paste0(iyear %/% 10 * 10, "s")) %>%
+  group_by(region_txt) %>% filter(n() >= 1000) %>%
+  group_by(region_txt, decade) %>% summarise(high = mean(casualty_class == "High"), n = n(), .groups = "drop") %>%
+  filter(n >= 50) %>%
+  ggplot(aes(decade, fct_reorder(region_txt, high), fill = high)) + geom_tile(colour = "white") +
+  geom_text(aes(label = pct(high, 0), colour = high > 0.15), size = 3.2) +
+  scale_colour_manual(values = c(`TRUE` = "white", `FALSE` = "black"), guide = "none") +
+  scale_fill_gradient(low = "#FBEDE7", high = "#9E2A2B", labels = percent, name = "High-casualty share") +
+  guides(fill = guide_colourbar(barwidth = 14)) +
+  labs(x = NULL, y = NULL)
+```
+
+```{r}
+assoc <- gtd %>% transmute(`Attack type` = attacktype1_txt, `Weapon sub-type` = weapsubtype1_txt,`Target type` = targtype1_txt, Region = region_txt,`Suicide attack` = suicide, `Claimed` = claimed, Decade = factor(iyear %/% 10 * 10), `Multiple-incident` = multiple, class = casualty_class)
+
+# For one predictor: share of High-casualty attacks in each level (levels with >= 100 attacks),
+# then the lowest share, the highest share and the gap between them
+high_spread <- function(x, y, min_n = 100) {
+  tibble(level = coalesce(as.character(x), "Unknown"), high = y == "High") %>%
+    group_by(level) %>% summarise(n = n(), share = mean(high), .groups = "drop") %>%
+    filter(n >= min_n) %>%
+    summarise(lowest = min(share), highest = max(share), gap = highest - lowest)
+}
+
+assoc_tab <- map_dfr(setdiff(names(assoc), "class"), function(v)
+  high_spread(assoc[[v]], assoc$class) %>% mutate(Predictor = v, .before = 1)) %>%
+  arrange(desc(gap))
+
+# Shares quoted in the text below
+class_share <- function(d, k) mean(d$casualty_class == k)
+p_suicide_high <- class_share(filter(gtd, suicide == "Yes"), "High")
+p_other_high <- class_share(filter(gtd, suicide == "No"), "High")
+p_facility_none <- class_share(filter(gtd, attacktype1_txt == "Facility/Infrastructure Attack"), "None")
+p_assassination_low <- class_share(filter(gtd, attacktype1_txt == "Assassination"), "Low")
+p_bomb_explosives <- mean(filter(gtd, attacktype1_txt == "Bombing/Explosion")$weaptype1_txt == "Explosives")
+
+knitr::kable(assoc_tab %>% mutate(across(c(lowest, highest, gap), ~ pct(.x, 0))),
+             col.names = c("Predictor", "Lowest High share", "Highest High share", "Gap"),
+             caption = "Table 2. Share of High-casualty attacks across the levels of each predictor (levels with at least 100 attacks). A larger gap means the predictor separates severe attacks more clearly.")
+```
+
+Figure 2 describes the distribution of attack severity depending on the attack type. About `r pct(p_facility_none, 0)` of facility/infrastructure attacks hurt nobody. Assassinations almost always hurt a few people (about `r pct(p_assassination_low, 0)` Low). Bombings and armed assaults spread across all four classes, and about one in eight bombings and one in nine armed assaults are High-casualty. Suicide attacks are rare, but `r pct(p_suicide_high, 0)` of them are High-casualty, against `r pct(p_other_high, 0)` of other attacks.
+
+Figure 3 then shows how high-casualty attacks vary by region and decade. The High-casualty share peaked at more than 20% in the 2000s in the Middle East & North Africa and Sub-Saharan Africa, and at nearly 20% in the 1990s in South Asia. In Western Europe and North America it stayed at about 5% or below. The same tactic can therefore carry a very different risk depending on where and when it happens, so we kept year and fine-grained location (country, latitude/longitude), not just region.
+
+To compare predictors on one scale, Table 2 asks: how much does the share of High-casualty attacks differ between a predictor's levels? The largest gaps are for `r paste0(tolower(assoc_tab$Predictor[1:3]), collapse = ", ")`. Attack type and weapon are also strongly linked (`r pct(p_bomb_explosives)` of bombings use explosives), and region mixes with tactic. That argues for tree ensembles, which capture interactions automatically, and is a warning sign for Naive Bayes, which assumes predictors are independent. Unknown perpetrator group, unclaimed attacks and unknown weapon types have their own severity profiles, so we kept them as explicit levels instead of deleting them.
+
+# Model Implementation Details
+
+## Preprocessing and splitting strategy
+
+```{r features}
+# helper function - replace missing as unknown for specified columns
+to_unknown <- function(x) {
+  ifelse(is.na(x), "Unknown", x)
+}
+gtd <- gtd %>%
+  mutate(across(
+    c(weapsubtype1_txt, targsubtype1_txt, natlty1_txt, gname, country_txt),
+    to_unknown
+  ))
+
+# bin the number of perpetrators + level them explicitly
+gtd <- gtd %>%
+  mutate(
+    perps = case_when(
+      is.na(nperps) ~ "Unknown",
+      nperps < 0 ~ "Unknown",
+      nperps == 1 ~ "1",
+      nperps >= 2 & nperps <= 5 ~ "2–5",
+      nperps >= 6 & nperps <= 20 ~ "6–20",
+      nperps > 20 ~ ">20",
+      TRUE ~ "Unknown"
+    ),
+    perps = factor(perps, levels = c("1", "2–5", "6–20", ">20", "Unknown"))
+  )
+
+# add a new column describing whether the target was foreign to where the attack took place
+gtd <- gtd %>%
+  mutate(
+    foreign_target = case_when(
+      natlty1_txt == "Unknown" ~ "Unknown",
+      natlty1_txt != country_txt ~ "Yes",
+      natlty1_txt == country_txt ~ "No",
+      TRUE ~ "Unknown"
+    ),
+    foreign_target = factor(foreign_target, levels = c("No", "Yes", "Unknown"))
+  )
+
+# to keep additional information, count the attack, weapon and target type for attack complexity
+gtd <- gtd %>%
+  mutate(
+    n_attack_types = (!is.na(attacktype2_txt)) + (!is.na(attacktype3_txt)),
+    n_weapon_types = (!is.na(weaptype2_txt)) + (!is.na(weaptype3_txt)) + (!is.na(weaptype4_txt)),
+    n_targets = (!is.na(targtype2_txt)) + (!is.na(targtype3_txt))
+  )
+
+# fix impossible coordinates
+gtd <- gtd %>%
+  mutate(
+    latitude  = ifelse(abs(latitude) > 90, NA, latitude),
+    longitude = ifelse(abs(longitude) > 180, NA, longitude)
+  )
+
+# rids of missing values in categorical variables before converting to factor
+gtd <- gtd %>%
+  mutate(
+    across(c(attacktype1_txt, weaptype1_txt, targtype1_txt, region_txt), to_unknown),
+    across(c(attacktype1_txt, weaptype1_txt, targtype1_txt, region_txt), factor)
+  )
+
+# The final 26 predictors are shared by all five models
+features <- c("attacktype1_txt", "weaptype1_txt", "weapsubtype1_txt", "targtype1_txt", "targsubtype1_txt",
+              "gname", "claimed", "perps", "individual", "suicide", "multiple", "extended", "vicinity",
+              "ishostkid", "INT_ANY", "foreign_target", "n_attack_types", "n_weapon_types", "n_targets",
+              "country_txt", "region_txt", "latitude", "longitude", "coord_missing", "iyear", "imonth")
+```
+
+```{r split}
+set.seed(5003)
+
+# create 80/20 test train split while taking into account the high class imbalance
+train_idx <- createDataPartition(gtd$casualty_class, p = 0.8, list = FALSE)[, 1]
+train_raw <- gtd[train_idx, ]
+test_raw  <- gtd[-train_idx, ]
+```
+
+```{r prep}
+# helper function - with so many unique entries, focus on only the most popular entries. Rest are "Others"
+top_levels <- function(x, n) {
+  counts <- table(x)                         
+  sorted_counts <- sort(counts, decreasing = TRUE)
+  names(head(sorted_counts, n))           
+}
+
+# helper function - learn from the training data:
+  # apply top_levels() to certain variables with many unique entries. The number of levels are determined after looking at the variables itself
+prep_fit <- function(d) {
+  top_categories <- list(
+    country_txt      = top_levels(d$country_txt, 25),
+    gname            = top_levels(d$gname, 25),
+    targsubtype1_txt = top_levels(d$targsubtype1_txt, 30),
+    weapsubtype1_txt = top_levels(d$weapsubtype1_txt, 15)
+  )
+
+  # Calculate coordinate medians
+  coord_medians <- d %>%
+    group_by(region_txt) %>%
+    summarise(
+      lat_med = median(latitude, na.rm = TRUE),
+      lon_med = median(longitude, na.rm = TRUE),
+      .groups = "drop" 
+    )
+
+  # Return results
+  list(top = top_categories, coord_medians = coord_medians)
+}
+
+# apply the changes
+prep_apply <- function(d, pp) {
+
+  for (col_name in names(pp$top)) {
+    allowed_values <- pp$top[[col_name]]
+
+    # If the value is in the allowed list, keep it. If not, make it "Other".
+    new_col <- ifelse(d[[col_name]] %in% allowed_values, d[[col_name]], "Other")
+    d[[col_name]] <- factor(new_col, levels = c(allowed_values, "Other"))
+  }
+
+  d <- d %>%
+    left_join(pp$coord_medians, by = "region_txt") %>%
+    mutate(
+      coord_missing = ifelse(is.na(latitude) | is.na(longitude), "Yes", "No"),
+      coord_missing = factor(coord_missing, levels = c("No", "Yes")),
+
+      latitude  = ifelse(is.na(latitude), lat_med, latitude),
+      longitude = ifelse(is.na(longitude), lon_med, longitude)
+    ) %>%
+    select(-lat_med, -lon_med)
+
+  stopifnot(!anyNA(d$latitude), !anyNA(d$longitude))
+  return(d)
+}
+
+# execution
+pp <- prep_fit(train_raw)
+train <- prep_apply(train_raw, pp)
+test <- prep_apply(test_raw, pp)
+```
+
+For the preprocessing, the raw columns are first transformed into predictors ready for modelling. Blank categories become an explicit `Unknown` level, because models cannot use missing values and "Unknown" carries information (as above). `-9`/`-99` and blanks in GTD flags were recoded the same way rather than treated as numbers. Coordinates outside the valid range (|latitude| > 90, |longitude| > 180) are data-entry errors and are set to missing.
+
+Before going any further, we held out a stratified 20% test set (`r num(nrow(test))` attacks) with `set.seed(5003)` and `caret::createDataPartition()` (Kuhn, 2008), which samples within each class so all four classes keep their proportions. All tuning and model comparison used the `r num(nrow(train))` training attacks only.
+
+Further preprocessing involves learning from the data. It keeps only the most common levels of the four high-cardinality factors (e.g. the top 25 of `r num(n_distinct(gtd$gname))` perpetrator groups) and pools the rest as "Other", so the model only learns from levels with enough attacks. It also fills missing coordinates with the median of the attack's region, after recording them in a `coord_missing` flag. `prep_fit()` learns the kept levels and regional medians from the training data only, and `prep_apply()` applies them unchanged to the test data. `r pct(mean(train$coord_missing == "Yes"))` of training attacks had imputed coordinates. During cross-validation these two steps are repeated inside every fold, so validation folds stay unseen.
+
+Several columns were removed to prevent data leakage. `nkill`, `nwound` and all their sub-counts were removed since they define the target. We also removed `success` (a successful assassination is one where the target is killed) as it partly encodes the outcome. Property damage and hostage outcomes were removed because they are consequences of the attack, not characteristics of it.
+
+## Feature engineering
+
+```{r feature-table}
+# Create the data frame column by column
+fe <- data.frame(
+  Feature = c(
+    "Grouped categories", 
+    "`perps`", 
+    "`foreign_target`", 
+    "`n_attack_types`, `n_weapon_types`, `n_targets`", 
+    "`coord_missing`"
+  ),
+  Values = c(
+    "Top 25 countries, 25 groups, 30 target and 15 weapon sub-types kept, the rest become \"Other\"", 
+    "Number of perpetrators binned 1, 2–5, 6–20, >20 or Unknown", 
+    "Victim nationality differs from the attack location", 
+    "Count of recorded secondary attack, weapon and target types", 
+    "Indicator for imputed latitude/longitude"
+  ),
+  Rationale = c(
+    sprintf("%s groups would overfit and make one-hot encoding very wide", num(n_distinct(gtd$gname))),
+    sprintf("Raw `nperps` is `−99` or blank (unknown) for %s of attacks", pct(mean(gtd$perps == "Unknown"), 0)),
+    "Attacks on foreign targets may differ in planning and severity",
+    "Complex, multi-method attacks tend to be larger",
+    "Keeps track of where the location was imputed"
+  ),
+  stringsAsFactors = FALSE # Prevents R from turning text into factors
+)
+
+# Render the table
+knitr::kable(fe, caption = "Table 3. Engineered features (26 predictors in total).")
+```
+
+The 26 predictors were first chosen by domain knowledge and leakage rules. Free-text fields (summaries, motives, citations), identifiers and source metadata were dropped. We then tested the choice with data by exploring it with PCA and by comparing it with the plan's four predictors (Section 4.1).
+
+**Dimension reduction with PCA.** Some of the 26 predictors are categorical variables with up to 30 levels. To examine whether we could reduce dimensions, we one-hot encoded them (one 0/1 column per level) and centred and scaled every column before `prcomp()`, using the training data only.
+
+```{r pca}
+# One-hot encode
+onehot_all <- function(d, feats = features) {
+  d <- as.data.frame(d[feats])
+  fac <- names(d)[sapply(d, is.factor)]
+  as.matrix(sparse.model.matrix(~ . - 1, d, contrasts.arg = lapply(d[fac], contrasts, contrasts = FALSE)))
+}
+
+# Fit PCA on data d 
+pca_fit <- function(d, feats = features) {
+  x <- onehot_all(d, feats)
+  keep <- apply(x, 2, sd) > 0  # drop columns that never vary (levels absent from d)
+  pca <- prcomp(x[, keep], center = TRUE, scale. = TRUE, retx = FALSE)
+  list(feats = feats, keep = keep, center = pca$center, scale = pca$scale, rotation = pca$rotation,
+       var_share = pca$sdev^2 / sum(pca$sdev^2), n_cols = sum(keep))
+}
+
+# Scores of data d on the first k components of a fitted PCA
+pca_scores <- function(d, pm, k) {
+  x <- onehot_all(d, pm$feats)[, pm$keep, drop = FALSE]
+  as.data.frame(scale(x, center = pm$center, scale = pm$scale) %*% pm$rotation[, seq_len(k)])
+}
+
+pca_train <- cached("v2_pca", pca_fit(train))
+pca_var <- tibble(component = seq_along(pca_train$var_share), share = pca_train$var_share,
+                  cum_var = cumsum(share))
+n_pc80 <- which(pca_var$cum_var >= 0.8)[1]
+n_pc90 <- which(pca_var$cum_var >= 0.9)[1]
+pc1_top <- names(sort(abs(pca_train$rotation[, 1]), decreasing = TRUE))[1:3]
+
+# PC1 and PC2 scores for a random sample of 5,000 training attacks (for plotting)
+set.seed(5003)
+pca_idx <- sample(nrow(train), 5000)
+pca_plot_data <- pca_scores(train[pca_idx, ], pca_train, 2) %>%
+  mutate(class = train$casualty_class[pca_idx]) %>% arrange(class)
+```
+
+```{r fig-pca, out.width = "100%", fig.height = 3.0, fig.cap = "Figure 4. PCA of the 26 one-hot encoded predictors (training data). Left: cumulative variance explained (dashed line = 80%). Right: 5,000 training attacks on the first two components."}
+
+p_var <- ggplot(pca_var, aes(component, cum_var)) +
+  geom_line(colour = "#5B7083") +
+  geom_hline(yintercept = 0.8, linetype = "dashed", colour = "#9E2A2B") +
+  scale_y_continuous(labels = percent, limits = c(0, 1)) +
+  labs(x = "Number of components", y = "Cumulative variance", title = "Variance is spread thinly")
+
+p_sc <- ggplot(pca_plot_data, aes(PC1, PC2, colour = class)) +
+  geom_point(alpha = 0.35, size = 0.6) +
+  scale_colour_manual(values = sev_cols, name = NULL) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(x = sprintf("PC1 (%s)", pct(pca_var$share[1])), 
+       y = sprintf("PC2 (%s)", pct(pca_var$share[2])),
+       title = "Severity classes overlap")
+
+p_var + p_sc + plot_layout(widths = c(1, 1.3))
+```
+
+One-hot encoding turns the 26 predictors into `r pca_train$n_cols` columns. The variance is spread thinly: the first component explains only `r pct(pca_var$share[1])`, and `r n_pc80` components are needed for 80% of the variance (`r n_pc90` for 90%). PC1 is driven mainly by `r paste0("\x60", pc1_top, "\x60", collapse = ", ")`. On the first two components the four severity classes overlap heavily (Figure 4, right), so the directions in which attacks vary most are not the directions that separate severe attacks from minor ones. This is expected, because PCA ignores the outcome. Scaling one-hot columns also gives factors with many levels more weight, since every level becomes its own column. PCA therefore offers no clear reduction, and its components would be hard to explain to responders. We kept the 26 original predictors.
+
+## Classification models fitted
+
+```{r metrics}
+# Function for validation
+evaluate_predictions <- function(actual, predicted) {
+  confusion <- table(Actual = factor(actual, levels = class_levels), Predicted = factor(predicted, levels = class_levels))
+  true_positives <- diag(confusion)
+  support <- rowSums(confusion)
+  precision <- true_positives / pmax(colSums(confusion), 1)
+  recall <- true_positives / pmax(support, 1)
+  f1 <- ifelse(precision + recall == 0, 0, 2 * (precision * recall / (precision + recall)))
+  high_under <- mean(predicted[actual == "High"] %in% c("None", "Low"))
+  list(confusion = confusion,
+       per_class = data.frame(Class = class_levels, Precision = unname(precision), Recall = unname(recall), F1 = unname(f1), Support = unname(support)),
+       overall = c(Accuracy = sum(true_positives) / sum(confusion), Macro_F1 = mean(f1),
+                   High_Recall = unname(recall["High"]), High_Under = high_under))
+}
+```
+
+```{r models}
+# Calculate weights for each training data
+# "balanced" gives a rarer class a larger weight, so mistakes on it cost the model more
+class_weights <- function(y, type = "none") {
+  if (type == "none") return(rep(1, length(y)))
+
+  counts <- table(y)
+  weight_per_class <- as.numeric(length(y) / (nlevels(y) * counts))
+  weight_per_class[as.integer(y)]
+}
+
+# Dummy Columns: turn the predictors into a numeric matrix of 0/1 columns
+design_matrix <- function(data) {
+  sparse.model.matrix(reformulate(features), data = data)[, -1, drop = FALSE]
+}
+
+# The predicted class is the one with the highest probability
+probabilities_to_classes <- function(probabilities) {
+  class_levels[max.col(probabilities, ties.method = "first")]
+}
+
+# CNB Binning: Naive Bayes uses categories only, so the numeric predictors become categories
+bin_for_cnb <- function(data) {
+  predictors <- as.data.frame(data[features])
+  predictors$latitude <- cut(predictors$latitude, seq(-90, 90, 10), include.lowest = TRUE)
+  predictors$longitude <- cut(predictors$longitude, seq(-180, 180, 10), include.lowest = TRUE)
+  predictors$iyear <- cut(predictors$iyear, seq(1970, 2030, 10), right = FALSE)
+  predictors$imonth <- factor(predictors$imonth, levels = 0:12)
+  predictors$n_attack_types <- factor(predictors$n_attack_types, levels = 0:3)
+  predictors$n_weapon_types <- factor(predictors$n_weapon_types, levels = 0:3)
+  predictors$n_targets <- factor(predictors$n_targets, levels = 0:3)
+  predictors
+}
+
+# CNB predictions
+predict_cnb <- function(fold, laplace = 1) {
+  training <- bin_for_cnb(fold$training_predictors)
+  validation <- bin_for_cnb(fold$validation_predictors)
+
+  model <- naive_bayes(x = training, y = fold$training_outcome, laplace = laplace)
+
+  probabilities <- predict(model, newdata = validation, type = "prob")[, class_levels]
+  probabilities_to_classes(probabilities)
+}
+
+# Random Forest predictions
+predict_rf <- function(fold, mtry = 5, min.node.size = 5, weights = "none", num.trees = 300,
+                       feats = features, importance = "none", return_model = FALSE) {
+  training <- as.data.frame(fold$training_predictors[feats])
+  validation <- as.data.frame(fold$validation_predictors[feats])
+
+  model <- ranger(
+    x = training,
+    y = fold$training_outcome,
+    num.trees = num.trees,
+    mtry = min(mtry, length(feats)),
+    min.node.size = min.node.size,
+    case.weights = class_weights(fold$training_outcome, weights),
+    probability = TRUE,
+    respect.unordered.factors = "order",
+    importance = importance,
+    num.threads = n_cores,
+    seed = 5003,
+    verbose = FALSE
+  )
+
+  probabilities <- predict(model, data = validation, num.threads = n_cores)$predictions[, class_levels]
+  predictions <- probabilities_to_classes(probabilities)
+
+  if (return_model) return(list(model = model, predictions = predictions))
+  predictions
+}
+
+# Decision Tree predictions
+dummy_data_frame <- function(data) {
+  dummies <- as.data.frame(as.matrix(design_matrix(data)))
+  colnames(dummies) <- make.names(colnames(dummies), unique = TRUE)
+  dummies
+}
+
+predict_tree <- function(fold, cp = 0.01, weights = "none") {
+  training <- dummy_data_frame(fold$training_predictors)
+  training$casualty_class <- fold$training_outcome
+  validation <- dummy_data_frame(fold$validation_predictors)
+
+  model <- rpart(
+    casualty_class ~ ., data = training, method = "class",
+    weights = class_weights(fold$training_outcome, weights),
+    control = rpart.control(cp = cp, xval = 0, maxcompete = 0, maxsurrogate = 0)
+  )
+
+  probabilities <- predict(model, newdata = validation, type = "prob")[, class_levels]
+  probabilities_to_classes(probabilities)
+}
+
+# Multinomial Logistic Regression predictions
+predict_multinom <- function(fold, alpha = 0.5, lambda = 0.001, weights = "none") {
+  training_matrix <- design_matrix(fold$training_predictors)
+  validation_matrix <- design_matrix(fold$validation_predictors)
+  lambda_path <- exp(seq(log(lambda * 100), log(lambda), length.out = 20))
+
+  model <- glmnet(
+    x = training_matrix, y = fold$training_outcome,
+    family = "multinomial", alpha = alpha, lambda = lambda_path,
+    weights = class_weights(fold$training_outcome, weights)
+  )
+
+  probabilities <- predict(model, newx = validation_matrix, s = lambda, type = "response")[, class_levels, 1]
+  probabilities_to_classes(probabilities)
+}
+
+# XGBoost predictions
+predict_xgb <- function(fold, nrounds = 200, max_depth = 6, min_child_weight = 1, eta = 0.1, weights = "none") {
+  training_matrix <- design_matrix(fold$training_predictors)
+  validation_matrix <- design_matrix(fold$validation_predictors)
+
+  training_labels <- as.integer(fold$training_outcome) - 1
+
+  training_dmatrix <- xgb.DMatrix(
+    data = training_matrix,
+    label = training_labels,
+    weight = class_weights(fold$training_outcome, weights)
+  )
+
+  model <- xgb.train(
+    params = list(
+      objective = "multi:softprob",
+      num_class = length(class_levels),
+      max_depth = max_depth,
+      min_child_weight = min_child_weight,
+      eta = eta,
+      eval_metric = "mlogloss",
+      nthread = n_cores
+    ),
+    data = training_dmatrix,
+    nrounds = nrounds,
+    verbose = 0
+  )
+
+  probabilities <- predict(model, xgb.DMatrix(validation_matrix))
+  if (is.null(dim(probabilities))) {
+    probabilities <- matrix(probabilities, ncol = length(class_levels), byrow = TRUE)
+  }
+
+  probabilities_to_classes(probabilities)
+}
+
+# Tune Models
+model_functions <- list(
+  CNB = predict_cnb,
+  RF = predict_rf,
+  Tree = predict_tree,
+  Multinom = predict_multinom,
+  XGBoost = predict_xgb
+)
+
+# Names shown in the tables
+model_labels <- c(
+  CNB = "Categorical Naive Bayes",
+  RF = "Random forest",
+  Tree = "Decision tree",
+  Multinom = "Multinomial logistic (elastic net)",
+  XGBoost = "XGBoost"
+)
+```
+
+All five models planned in Phase 1 were fitted. Each one is a function that takes a fold and returns predicted classes, so every model runs through identical folds and metrics. The predicted class is the one with the highest probability, and `evaluate_predictions()` turns predictions into macro-F1, accuracy, High-class recall and the share of High attacks predicted as None or Low.
+
+* **Multinomial logistic regression with elastic net** (`glmnet`; Friedman et al., 2010). An interpretable linear baseline. The penalty stabilises the one-hot-encoded columns.
+* **Decision tree** (`rpart`; Therneau & Atkinson, 2026). Readable rules, pruned by the complexity parameter. It was grown on dummy columns, because with four classes `rpart` searches every possible grouping of a factor's levels, which is infeasible for 25–30-level factors.
+* **Random forest** (`ranger`; Breiman, 2001; Wright & Ziegler, 2017). Bagged, de-correlated trees that capture interactions such as attack type × region.
+* **Gradient boosting** (`xgboost`; Chen & Guestrin, 2016). Trees built one after another, each focusing on the cases the previous trees got wrong.
+* **Categorical Naive Bayes** (`naivebayes`; Majka, 2024). A fast probabilistic benchmark that assumes predictors are independent within each class. Coordinates and year were binned so that every predictor is categorical.
+
+## Hyperparameter tuning
+
+```{r cv-helpers}
+# 5 stratified folds
+# prep_fit() is re-learned on each fold's training part, so nothing leaks from its validation part
+create_prepared_folds <- function(data) {
+  set.seed(5003)
+  validation_folds <- createFolds(data$casualty_class, k = 5)
+
+  lapply(validation_folds, function(validation_rows) {
+    fold_training <- data[-validation_rows, ]
+    fold_validation <- data[validation_rows, ]
+    fold_preparation <- prep_fit(fold_training)
+
+    list(
+      training_predictors = prep_apply(fold_training, fold_preparation),
+      validation_predictors = prep_apply(fold_validation, fold_preparation),
+      training_outcome = fold_training$casualty_class,
+      validation_outcome = fold_validation$casualty_class
+    )
+  })
+}
+
+# Tune on a 30,000-row stratified subset of the training data
+set.seed(5003)
+tuning_data <- train_raw %>%
+  group_by(casualty_class) %>%
+  slice_sample(prop = 30000 / nrow(train_raw)) %>%
+  ungroup()
+
+prepared_folds <- create_prepared_folds(train_raw)
+tuning_folds <- create_prepared_folds(tuning_data)
+
+# Scores of one model on every fold (one row per fold). settings is a list of hyperparameters
+evaluate_model_cv <- function(predict_function, settings = list(), folds = prepared_folds) {
+  fold_results <- lapply(folds, function(fold) {
+    predictions <- do.call(predict_function, c(list(fold = fold), settings))
+    scores <- evaluate_predictions(fold$validation_outcome, predictions)$overall
+    as.data.frame(as.list(scores))
+  })
+
+  do.call(rbind, fold_results)
+}
+
+# Try every row of a hyperparameter grid (one row per setting, best setting first)
+tune_model_cv <- function(predict_function, parameter_grid, folds = tuning_folds) {
+  grid_results <- lapply(seq_len(nrow(parameter_grid)), function(setting_number) {
+    settings <- as.list(parameter_grid[setting_number, ])
+    fold_scores <- evaluate_model_cv(predict_function, settings, folds)
+
+    data.frame(
+      parameter_grid[setting_number, ],
+      Mean_macro_F1 = mean(fold_scores$Macro_F1),
+      Mean_accuracy = mean(fold_scores$Accuracy),
+      Mean_high_recall = mean(fold_scores$High_Recall),
+      Mean_high_under = mean(fold_scores$High_Under)
+    )
+  })
+  grid_results <- do.call(rbind, grid_results)
+
+  # Select the best configuration by Macro F1, then Accuracy
+  grid_results[order(-grid_results$Mean_macro_F1, -grid_results$Mean_accuracy), ]
+}
+```
+
+```{r tuning}
+# Hyperparameter grids
+parameter_grids <- list(
+  CNB = expand_grid(laplace = c(0.1, 0.5, 1, 2)),
+  RF = expand_grid(mtry = c(3, 5, 8), min.node.size = c(5, 20), weights = c("none", "balanced")),
+  Tree = expand_grid(cp = c(1e-4, 5e-4, 1e-3, 5e-3), weights = c("none", "balanced")),
+  Multinom = expand_grid(alpha = c(0.5, 1), lambda = c(1e-3, 1e-2), weights = c("none", "balanced")),
+  XGBoost = expand_grid(max_depth = c(4, 6, 8), min_child_weight = c(1, 5), weights = c("none", "balanced"))
+)
+
+# Implemented caching to avoid long grid search time. (Assisted by AI)
+tuning_results <- list()
+best_parameters <- list()
+
+for (model_name in names(model_functions)) {
+  tuning_results[[model_name]] <- cached(
+    paste0("v2_tuning_", model_name),
+    tune_model_cv(model_functions[[model_name]], parameter_grids[[model_name]])
+  )
+
+  # Select Best Params: the first row, keeping only the hyperparameter columns
+  setting_names <- names(parameter_grids[[model_name]])
+  best_parameters[[model_name]] <- tuning_results[[model_name]][1, setting_names, drop = FALSE]
+}
+
+# Random Forest: more trees for the final forest
+best_parameters$RF$num.trees <- 500
+```
+
+```{r tuning-table}
+# Write one model's selected settings as text
+settings_as_text <- function(settings) {
+  paste(names(settings), sapply(settings, as.character), sep = " = ", collapse = ", ")
+}
+
+tuning_table <- data.frame(
+  Model = model_labels[names(tuning_results)],
+  `Grid size` = sapply(parameter_grids, nrow),
+  `Selected hyperparameters` = sapply(best_parameters, settings_as_text),
+  `CV macro-F1` = sapply(tuning_results, function(results) results$Mean_macro_F1[1]),
+  check.names = FALSE
+)
+
+knitr::kable(tuning_table, digits = 3, row.names = FALSE,
+             caption = "Table 4. Tuning grids and selected hyperparameters (5-fold CV, 30k subsample).")
+```
+
+```{r fig-weights, fig.height = 3.2, fig.cap = "Figure 5. Effect of class weighting at each model's best setting: share of true High-casualty attacks predicted as None or Low."}
+# For each model with class weights, find its best unweighted and its best weighted setting
+best_by_weight <- bind_rows(tuning_results[c("RF", "Tree", "Multinom", "XGBoost")], .id = "model") %>%
+  group_by(model, weights) %>%
+  slice_max(Mean_macro_F1, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  mutate(label = model_labels[model])
+
+# one row per model: High->None/Low share and accuracy, without and with class weights
+weight_effect <- best_by_weight %>%
+  select(model, weights, High_Under = Mean_high_under, Accuracy = Mean_accuracy) %>%
+  pivot_wider(names_from = weights, values_from = c(High_Under, Accuracy))
+
+best_by_weight %>%
+  mutate(weights = recode(weights, none = "Unweighted", balanced = "Class-weighted")) %>%
+  ggplot(aes(Mean_high_under, fct_reorder(label, Mean_high_under), colour = weights)) +
+  geom_line(aes(group = label), colour = "grey70") + geom_point(size = 3.5) +
+  scale_colour_manual(values = c(Unweighted = "#5B7083", `Class-weighted` = "#9E2A2B"), name = NULL) +
+  scale_x_continuous(labels = percent, limits = c(0, NA)) +
+  labs(x = "High-casualty attacks badly underestimated (predicted None/Low)", y = NULL)
+```
+
+Tuning used 5-fold stratified CV on a 30,000-attack stratified subsample of the training set, as the `r sum(sapply(parameter_grids, nrow))` configurations × 5 folds would have taken hours on all `r num(nrow(train))` training rows. Macro-F1 was the selection criterion, because it weights the rare classes equally with the common ones. XGBoost used a fixed 200 boosting rounds at learning rate 0.1. Class weighting was treated as a hyperparameter: "balanced" weights scale each attack by the inverse of its class frequency, so a missed High-casualty attack costs the model more. Naive Bayes has no case weights, so only its smoothing was tuned.
+
+Weighting was the single most consequential tuning decision. Averaged over the four weighted models, it cut the share of High-casualty attacks misread as None/Low from `r pct(mean(weight_effect$High_Under_none), 0)` to `r pct(mean(weight_effect$High_Under_balanced), 0)` (Figure 5), at a cost of `r sprintf("%.1f", 100 * mean(weight_effect$Accuracy_none - weight_effect$Accuracy_balanced))` points of accuracy. Since underestimating a mass-casualty attack is the costliest error for responders, we accepted that trade for the models where it improved macro-F1.
+
+# Model Evaluation and Selection
+
+## Cross-validated comparison
+
+```{r comparison}
+# 5-fold CV on the entire training data
+default_cv <- list()
+selected_cv <- list()
+
+for (model_name in names(model_functions)) {
+  default_cv[[model_name]] <- cached(
+    paste0("v2_cv_default_", model_name),
+    evaluate_model_cv(model_functions[[model_name]])
+  )
+  selected_cv[[model_name]] <- cached(
+    paste0("v2_cv_selected_", model_name),
+    evaluate_model_cv(model_functions[[model_name]], as.list(best_parameters[[model_name]]))
+  )
+}
+
+# Summarise the CV scores: one row per model, best Macro F1 first
+comparison <- do.call(rbind, lapply(names(selected_cv), function(model_name) {
+  scores <- selected_cv[[model_name]]
+  data.frame(
+    Model = model_name,
+    Default_F1 = mean(default_cv[[model_name]]$Macro_F1),
+    Macro_F1 = mean(scores$Macro_F1),
+    SD_F1 = sd(scores$Macro_F1),
+    Accuracy = mean(scores$Accuracy),
+    High_Recall = mean(scores$High_Recall),
+    High_Under = mean(scores$High_Under)
+  )
+}))
+comparison <- comparison[order(-comparison$Macro_F1), ]
+
+# One model's row of the comparison, used in the text below
+cv_row <- function(model_name) comparison[comparison$Model == model_name, ]
+
+planned_features <- c("attacktype1_txt", "weaptype1_txt", "targtype1_txt", "region_txt")
+
+forest_scores_with <- function(feature_set) {
+  settings <- c(as.list(best_parameters$RF), list(feats = feature_set))
+  colMeans(evaluate_model_cv(predict_rf, settings, tuning_folds))
+}
+
+ablation <- cached("v2_ablation", list(
+  planned = forest_scores_with(planned_features),
+  all = forest_scores_with(features)
+))
+
+# accuracy of always predicting the most common training class
+most_common_class <- names(which.max(table(train$casualty_class)))
+majority_baseline <- mean(test$casualty_class == most_common_class)
+```
+
+The tuned models were refit and compared with 5-fold stratified CV on the full training set, using the same folds for every model. Model selection was based only on these results; the test set was kept aside until the choice was made.
+
+```{r comparison-table}
+comparison_table <- data.frame(
+  Model = model_labels[comparison$Model],
+  `Default macro-F1` = comparison$Default_F1,
+  `Tuned macro-F1` = comparison$Macro_F1,
+  `SD (folds)` = comparison$SD_F1,
+  Accuracy = comparison$Accuracy,
+  `High recall` = comparison$High_Recall,
+  `High → None/Low` = comparison$High_Under,
+  check.names = FALSE
+)
+
+knitr::kable(comparison_table, digits = 3, row.names = FALSE,
+             caption = "Table 5. 5-fold CV results on the full training set (default macro-F1 is untuned model).")
+```
+
+The two tree ensembles lead on macro-F1 and every model beats the majority-class accuracy of `r pct(majority_baseline)`. The per-fold SDs are small, so even minute differences between models are meaningful. Tuning lifted every model except Naive Bayes, which has little to tune, and helped the single tree most because the default pruning was far too severe.
+
+With the plan's four predictors (attack type, weapon type, target type, region), the tuned forest reached a macro-F1 of `r sprintf("%.2f", ablation$planned["Macro_F1"])` on the tuning folds. The 26 predictors raised this to `r sprintf("%.2f", ablation$all["Macro_F1"])`. That gain is larger than the gap between the best and worst of the five algorithms. Therefore, better features mattered more than a different algorithm.
+
+## Final model on the untouched test set
+
+```{r scenario}
+# A firearms attack by a small group on civilians at a Sydney beach, and the same attack in Baghdad.
+scenario <- tibble(
+  attacktype1_txt = "Armed Assault", weaptype1_txt = "Firearms", weapsubtype1_txt = "Automatic or Semi-Automatic Rifle",
+  targtype1_txt = "Private Citizens & Property", targsubtype1_txt = "Unnamed Civilian/Unspecified",
+  gname = "Unknown", claimed = "No", perps = "2–5", individual = "No", suicide = "No", multiple = "No",
+  extended = "No", vicinity = "No", ishostkid = "No", INT_ANY = "No", foreign_target = "No",
+  n_attack_types = 0, n_weapon_types = 0, n_targets = 0, iyear = 2020, imonth = 12,
+  country_txt = c("Australia", "Iraq"), region_txt = c("Australasia & Oceania", "Middle East & North Africa"),
+  latitude = c(-33.891, 33.315), longitude = c(151.277, 44.366))
+for (v in intersect(names(scenario), names(gtd)))
+  if (is.factor(gtd[[v]])) scenario[[v]] <- factor(scenario[[v]], levels = levels(gtd[[v]]))
+scenario <- prep_apply(scenario, pp)
+```
+
+```{r final}
+# The final "fold": train on all the training data, predict the untouched test set
+final_fold <- list(
+  training_predictors = train,
+  validation_predictors = test,
+  training_outcome = train$casualty_class,
+  validation_outcome = test$casualty_class
+)
+
+# The forest is also asked for permutation importance and for the scenario above
+final_rf <- cached("v2_final_RF", {
+  rf_settings <- c(list(fold = final_fold, importance = "permutation", return_model = TRUE),
+                   as.list(best_parameters$RF))
+  rf_fit <- do.call(predict_rf, rf_settings)
+  scenario_data <- as.data.frame(scenario[features])
+  scenario_prediction <- predict(rf_fit$model, data = scenario_data, num.threads = n_cores)
+
+  list(
+    predictions = rf_fit$predictions,
+    importance = rf_fit$model$variable.importance,
+    scenario_probs = scenario_prediction$predictions[, class_levels, drop = FALSE]
+  )
+})
+
+# Test-set predictions of all five models
+final_predictions <- list(RF = final_rf$predictions)
+
+for (model_name in setdiff(names(model_functions), "RF")) {
+  final_predictions[[model_name]] <- cached(
+    paste0("v2_final_", model_name),
+    do.call(model_functions[[model_name]], c(list(fold = final_fold), as.list(best_parameters[[model_name]])))
+  )
+}
+
+# Final test-set evaluation
+test_results <- list()
+for (model_name in names(final_predictions)) {
+  test_results[[model_name]] <- evaluate_predictions(test$casualty_class, final_predictions[[model_name]])
+}
+
+test_overall <- do.call(rbind, lapply(names(test_results), function(model_name) {
+  data.frame(Model = model_name, as.list(test_results[[model_name]]$overall))
+}))
+
+# Values used in the text and tables below
+rf_test <- test_results$RF
+rf_f1 <- setNames(rf_test$per_class$F1, class_levels)
+scenario_probs <- final_rf$scenario_probs
+rownames(scenario_probs) <- c("Sydney beach, Australia", "Same attack in Baghdad, Iraq")
+```
+
+The chosen forest (Section 4.4) was refitted once on all `r num(nrow(train))` training attacks and then scored on the test set, which had not been used for any earlier decision.
+
+```{r fig-confusion, out.width = "68%", fig.height = 3.6, fig.width = 8.5, fig.cap = "Figure 6. Test-set confusion matrix for the random forest."}
+as_tibble(rf_test$confusion) %>% group_by(Actual) %>% mutate(row_pct = n / sum(n)) %>% ungroup() %>%
+  mutate(Actual = factor(Actual, levels = rev(class_levels)), Predicted = factor(Predicted, levels = class_levels)) %>%
+  ggplot(aes(Predicted, Actual, fill = row_pct)) + geom_tile(colour = "white") +
+  geom_text(aes(label = paste0(pct(row_pct, 0), "\n(", num(n), ")"), colour = row_pct > 0.45), size = 3.4) +
+  scale_colour_manual(values = c(`TRUE` = "white", `FALSE` = "black"), guide = "none") +
+  scale_fill_gradient(low = "#F4F6F8", high = "#9E2A2B", labels = percent, name = "Row %") +
+  labs(x = "Predicted class", y = "Actual class") + coord_fixed(0.6)
+```
+
+```{r test-table}
+knitr::kable(rf_test$per_class, digits = 3,
+             caption = sprintf("Table 6. Test-set per-class metrics for the random forest. Overall: macro-F1 = %.3f, accuracy = %.3f (majority baseline %.3f).",
+                               rf_test$overall["Macro_F1"], rf_test$overall["Accuracy"], majority_baseline))
+```
+
+On the `r num(nrow(test))` held-out attacks, the random forest scored macro-F1 = `r sprintf("%.3f", rf_test$overall["Macro_F1"])` and accuracy = `r pct(rf_test$overall["Accuracy"])`, against `r pct(majority_baseline)` for always guessing the most common class. The cross-validated estimates were `r sprintf("%.3f", cv_row("RF")$Macro_F1)` and `r pct(cv_row("RF")$Accuracy)`, so the model generalises to unseen attacks rather than overfitting the training data. It is very good at telling **no-casualty** attacks from the rest (F1 = `r sprintf("%.2f", rf_f1["None"])`). It finds `r pct(rf_test$overall["High_Recall"], 0)` of High-casualty attacks, and only `r pct(rf_test$overall["High_Under"], 0)` of them are badly underestimated as None/Low. Most errors fall between neighbouring classes, especially Moderate, which sits between Low and High and is the hardest class (F1 = `r sprintf("%.2f", rf_f1["Moderate"])`). For the record, the other four models finished in the same order as in Table 5 on the test set (macro-F1 from `r sprintf("%.3f", test_overall$Macro_F1[test_overall$Model == "XGBoost"])` for XGBoost down to `r sprintf("%.3f", test_overall$Macro_F1[test_overall$Model == "CNB"])` for Naive Bayes).
+
+## What drives severity?
+
+```{r fig-importance, fig.height = 3.6, fig.cap = "Figure 7. Permutation importance of the 12 most important predictors in the final random forest."}
+importance <- data.frame(variable = names(final_rf$importance), importance = final_rf$importance) %>%
+  arrange(desc(importance))
+importance %>% slice_head(n = 12) %>%
+  mutate(group = case_when(variable %in% c("attacktype1_txt", "weaptype1_txt", "weapsubtype1_txt") ~ "How (attack/weapon)",
+                           variable %in% c("targtype1_txt", "targsubtype1_txt") ~ "Who (target)",
+                           variable %in% c("longitude", "latitude", "country_txt", "region_txt", "iyear") ~ "Where & when",
+                           TRUE ~ "Perpetrator & context"),
+         variable = fct_reorder(coalesce(nice_names[variable], variable), importance)) %>%
+  ggplot(aes(importance, variable, fill = group)) + geom_col(width = 0.7) +
+  scale_fill_manual(values = c("How (attack/weapon)" = "#9E2A2B", "Who (target)" = "#E07B53",
+                               "Where & when" = "#5B7083", "Perpetrator & context" = "#B8C4CE"), name = NULL) +
+  labs(x = "Drop in accuracy when the variable is shuffled", y = NULL)
+```
+
+Permutation importance shuffles one predictor at a time and measures how much the forest's accuracy drops. The ranking matches the EDA. How an attack is carried out (attack type and weapon) matters most, closely followed by where and when (coordinates, year, country, region) and who is targeted. 
+
+## Final model selection
+
+We chose the **random forest**: highest cross-validated macro-F1. Its lead over XGBoost (`r sprintf("%.3f vs %.3f", cv_row("RF")$Macro_F1, cv_row("XGBoost")$Macro_F1)`) is `r round((cv_row("RF")$Macro_F1 - cv_row("XGBoost")$Macro_F1) / max(cv_row("RF")$SD_F1, cv_row("XGBoost")$SD_F1), 1)` times the per-fold SD, so it is unlikely to be fold noise, although XGBoost's number of rounds was fixed rather than tuned, which may understate it. The forest also had the highest accuracy. XGBoost is a reasonable alternative if what is important is not missing mass-casualty attacks: it recalled `r pct(cv_row("XGBoost")$High_Recall, 0)` of High-casualty attacks against the forest's `r pct(cv_row("RF")$High_Recall, 0)`. The interpretable models fell behind, confirming the interactions seen in EDA. Naive Bayes was last, as its independence assumption predicted.
+
+## Process reflection
+
+Several decisions only became visible because we went back to earlier stages. The EDA's evidence of class imbalance led to class weighting. Re-reading the codebook while defining features exposed the `success` leakage. The weak four-feature models suggested feature engineering. Further improvements:
+
+* be more outcome-focused (Figures 2–3, Table 2) into the planning stage, so the planned feature set was richer from the start
+* test an ordinal model (e.g. cumulative-logit or ordinal forest), since our classes are ordered and most errors are between neighbours
+
+# Conclusion and Insights
+
+In response to the research question, characteristics recorded in the GTD classify an attack's casualty severity far better than chance: macro-F1 of `r sprintf("%.2f", rf_test$overall["Macro_F1"])` and `r pct(rf_test$overall["Accuracy"], 0)` accuracy on unseen attacks, against `r pct(majority_baseline, 0)` for a naive guess. The model reliably separates harmless from harmful attacks. It is much less precise at telling Moderate from High, which is expected: the toll of a shooting or bombing also depends on crowd size, response time and luck.
+
+Further:
+
+* **The attack method is the strongest characteristic.** Attacks such as bombings, armed assaults on civilians, and suicide tactics are almost definitive signs of high casualties, therefore should be prepared even before casualty reports arrive.
+* **Location and era matter.** The same tactic has been far deadlier in some regions and decades than others, so benchmarks must be local and up to date.
+* **The model is for reference only** For a firearms attack by a small group on civilians at a Sydney beach, the forest gives a `r pct(scenario_probs[1, "High"], 0)` chance of more than 10 casualties and most likely predicts *`r colnames(scenario_probs)[which.max(scenario_probs[1, ])]`* (`r pct(max(scenario_probs[1, ]), 0)`). A real attack of that kind causing mass casualties is therefore far more severe than history would predict. This is exactly the kind of gap an after-action review should investigate. The identical attack in Baghdad gets a `r pct(scenario_probs[2, "High"], 0)` chance of being High-casualty (Table 7), so for this profile the method of attack shapes the forecast more than the location does.
+
+```{r scenario-table}
+knitr::kable(as_tibble(scenario_probs, rownames = "Scenario"), digits = 2,
+             caption = "Table 7. Predicted class probabilities for afirearms attack on civilians.")
+```
+
+**Limitations.** The GTD relies on media reports, so coverage and the share of "Unknown" codes vary by region and era, and 1993 records are missing entirely. Dropping attacks with unknown casualty counts may under-represent chaotic, poorly reported events. Some predictors, such as whether responsibility was claimed and the number of perpetrators, are often only confirmed after an attack, so the model describes attacks rather than forecasting them in the first minutes. The test set was a random split, so attacks from the same campaign can appear in both training and test data, thus a temporal split would be a stricter test. The data end in 2020, so recent trends are not captured.
+
+# References
+
+Breiman, L. (2001). Random forests. *Machine Learning, 45*(1), 5–32. https://doi.org/10.1023/A:1010933404324
+
+Chen, T., & Guestrin, C. (2016). XGBoost: A scalable tree boosting system. In *Proceedings of the 22nd ACM SIGKDD International Conference on Knowledge Discovery and Data Mining* (pp. 785–794). https://doi.org/10.1145/2939672.2939785
+
+Friedman, J., Hastie, T., & Tibshirani, R. (2010). Regularization paths for generalized linear models via coordinate descent. *Journal of Statistical Software, 33*(1), 1–22. https://doi.org/10.18637/jss.v033.i01
+
+Kuhn, M. (2008). Building predictive models in R using the caret package. *Journal of Statistical Software, 28*(5), 1–26. https://doi.org/10.18637/jss.v028.i05
+
+LaFree, G., & Dugan, L. (2007). Introducing the Global Terrorism Database. *Terrorism and Political Violence, 19*(2), 181–204. https://doi.org/10.1080/09546550701246817
+
+Majka, M. (2024). *naivebayes: High performance implementation of the naive Bayes algorithm in R* (R package version `r packageVersion("naivebayes")`) [Computer software]. https://CRAN.R-project.org/package=naivebayes
+
+National Consortium for the Study of Terrorism and Responses to Terrorism. (2021). *Global Terrorism Database codebook: Methodology, inclusion criteria, and variables*. University of Maryland. https://www.start.umd.edu/sites/default/files/2024-10/Codebook.pdf
+
+National Consortium for the Study of Terrorism and Responses to Terrorism. (2022). *Global Terrorism Database 1970–2020* [Data set]. University of Maryland. https://www.start.umd.edu/gtd
+
+Therneau, T., & Atkinson, B. (2026). *rpart: Recursive partitioning and regression trees* (R package version `r packageVersion("rpart")`) [Computer software]. https://CRAN.R-project.org/package=rpart
+
+Wright, M. N., & Ziegler, A. (2017). ranger: A fast implementation of random forests for high dimensional data in C++ and R. *Journal of Statistical Software, 77*(1), 1–17. https://doi.org/10.18637/jss.v077.i01
+
+# AI Use Statement {.unnumbered}
+
+Claude (Opus 5.5) was used to help debug the code, restructure the analysis pipeline, and edit the report
